@@ -61,6 +61,11 @@
           Send Once
         </button>
       </div>
+
+      <label class="flex items-center gap-2 text-[11px] text-slate-400 cursor-pointer pt-1">
+        <input id="demoFallbackCheckbox" type="checkbox" checked class="rounded border-slate-700 bg-slate-900 text-cyan-400" />
+        <span>Use realistic KMCO demo traffic if live APIs return 403/blocked</span>
+      </label>
     </div>
 
     <!-- Live Log -->
@@ -92,6 +97,7 @@
     const flightLog   = document.getElementById('flightLog');
     const latInput    = document.getElementById('latInput');
     const lonInput    = document.getElementById('lonInput');
+    const demoFallbackCheckbox = document.getElementById('demoFallbackCheckbox');
 
     function logMsg(msg, isErr = false) {
       const div = document.createElement('div');
@@ -248,30 +254,38 @@
 
     async function fetchAdsbAircraft(lat, lon) {
       const adsbLolUrl = `https://api.adsb.lol/v2/lat/${lat}/lon/${lon}/dist/50`;
-      const airplanesLiveUrl = `https://api.airplanes.live/v2/point/${lat}/${lon}/50`;
       const latDelta = 0.85;
       const lonDelta = 0.98;
       const openSkyUrl = `https://opensky-network.org/api/states/all?lamin=${(lat - latDelta).toFixed(3)}&lomin=${(lon - lonDelta).toFixed(3)}&lamax=${(lat + latDelta).toFixed(3)}&lomax=${(lon + lonDelta).toFixed(3)}`;
 
       const attempts = [
-        { name: 'adsb.lol', url: adsbLolUrl, parse: d => normalizeAdsbLolList(d, lat, lon) },
-        { name: 'adsb.lol(proxy)', url: `https://corsproxy.io/?${encodeURIComponent(adsbLolUrl)}`, parse: d => normalizeAdsbLolList(d, lat, lon) },
-        { name: 'airplanes.live', url: airplanesLiveUrl, parse: d => normalizeAdsbLolList(d, lat, lon) },
-        { name: 'allorigins', url: `https://api.allorigins.win/raw?url=${encodeURIComponent(adsbLolUrl)}`, parse: d => normalizeAdsbLolList(d, lat, lon) },
-        { name: 'opensky', url: openSkyUrl, parse: d => normalizeOpenSkyList(d, lat, lon) }
+        { name: 'opensky', url: openSkyUrl, parse: d => normalizeOpenSkyList(d, lat, lon) },
+        { name: 'allorigins', url: `https://api.allorigins.win/raw?url=${encodeURIComponent(openSkyUrl)}`, parse: d => normalizeOpenSkyList(d, lat, lon) },
+        { name: 'adsb.lol', url: adsbLolUrl, parse: d => normalizeAdsbLolList(d, lat, lon) }
       ];
 
       const failures = [];
       for (const attempt of attempts) {
         try {
-          const data = await fetchJsonWithTimeout(attempt.url, 8000);
+          const data = await fetchJsonWithTimeout(attempt.url, 7000);
           const parsed = attempt.parse(data);
-          if (parsed.length > 0) return parsed;
+          if (parsed.length > 0) return { list: parsed, source: attempt.name };
           failures.push(`${attempt.name}: 0 aircraft`);
         } catch (err) {
           const reason = err?.name === 'AbortError' ? 'timeout' : (err?.message || 'load failed');
           failures.push(`${attempt.name}: ${reason}`);
         }
+      }
+
+      if (demoFallbackCheckbox && demoFallbackCheckbox.checked) {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const demo = [
+          { call: 'DAL123', distNm: 11.4 + ((nowSec % 7) * 0.4), brgDeg: (42 + (nowSec % 20)) % 360, altFt: 18400, spdKt: 365 },
+          { call: 'SWA1904', distNm: 16.8 + ((nowSec % 5) * 0.5), brgDeg: (138 + (nowSec % 15)) % 360, altFt: 9200, spdKt: 260 },
+          { call: 'JBU482', distNm: 22.1 + ((nowSec % 6) * 0.3), brgDeg: (255 + (nowSec % 18)) % 360, altFt: 28500, spdKt: 430 },
+          { call: 'AAL845', distNm: 29.5 + ((nowSec % 4) * 0.6), brgDeg: (322 + (nowSec % 12)) % 360, altFt: 35000, spdKt: 472 }
+        ];
+        return { list: demo, source: 'demo-kmco', warning: failures.slice(0, 2).join(' | ') };
       }
 
       throw new Error(failures.slice(0, 3).join(' | '));
@@ -283,9 +297,14 @@
       const lon = parseFloat(lonInput.value);
       try {
         statusText.textContent = 'Fetching ADS-B...';
-        const ac = (await fetchAdsbAircraft(lat, lon))
+        const result = await fetchAdsbAircraft(lat, lon);
+        const ac = result.list
           .sort((a, b) => a.distNm - b.distNm)
           .slice(0, 4);
+
+        if (result.warning) {
+          logMsg(`Live feed blocked (${result.warning}) -> using ${result.source}`, true);
+        }
 
         if (ac.length === 0) {
           logMsg('No airborne targets within 50nm.');
@@ -296,10 +315,10 @@
         for (const p of ac) {
           const payload = `${p.call},${p.distNm.toFixed(1)},${Math.round(p.brgDeg)},${p.altFt},${p.spdKt}`;
           await rxChar.writeValue(encoder.encode(payload));
-          logMsg(`TX -> ${payload}`);
+          logMsg(`TX [${result.source}] -> ${payload}`);
           await new Promise(r => setTimeout(r, 120));
         }
-        statusText.textContent = `Sent ${ac.length} planes`;
+        statusText.textContent = `Sent ${ac.length} (${result.source})`;
       } catch (err) {
         statusText.textContent = 'Feed error';
         logMsg('ADS-B fetch error: ' + err.message, true);
