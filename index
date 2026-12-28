@@ -1,0 +1,231 @@
+<!DOCTYPE html>
+<html lang="en" class="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>SkySync Live BLE Bridge</title>
+  <script src="https://cdn.tailwindcss.com"></script>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700&family=JetBrains+Mono:wght@400;600;700&display=swap" rel="stylesheet" />
+  <style>
+    body { background: #050c14; color: #e2e8f0; font-family: 'Inter', sans-serif; }
+    .mono { font-family: 'JetBrains Mono', monospace; }
+  </style>
+</head>
+<body class="min-h-screen flex flex-col items-center justify-center p-4">
+
+  <div class="w-full max-w-md rounded-2xl bg-slate-900/90 border border-slate-800 p-5 shadow-2xl space-y-4">
+    <!-- Header -->
+    <div class="flex items-center justify-between">
+      <div>
+        <h1 class="text-lg font-bold text-white tracking-tight">SkySync <span class="text-cyan-400">BLE Bridge</span></h1>
+        <p class="text-xs text-slate-400">Open in <span class="text-slate-200 font-medium">Bluefy</span> on iPhone (or Chrome on PC/Android)</p>
+      </div>
+      <span id="bleBadge" class="mono text-[10px] font-bold px-2.5 py-1 rounded-full border border-slate-700 bg-slate-950 text-slate-400">
+        BLE: OFF
+      </span>
+    </div>
+
+    <!-- Step 1: Connect BLE -->
+    <div class="rounded-xl bg-slate-950/80 border border-slate-800 p-3.5 space-y-2.5">
+      <div class="text-xs font-semibold text-slate-300">1. Connect to ESP32 Radar</div>
+      <button id="connectBtn" class="w-full py-2.5 rounded-xl bg-cyan-500 hover:bg-cyan-400 text-slate-950 font-semibold text-sm transition">
+        Connect to SkySync-Radar
+      </button>
+    </div>
+
+    <!-- Step 2: Origin & Live Feed -->
+    <div class="rounded-xl bg-slate-950/80 border border-slate-800 p-3.5 space-y-3">
+      <div class="flex items-center justify-between">
+        <span class="text-xs font-semibold text-slate-300">2. Live ADS-B Feed</span>
+        <button id="gpsBtn" class="mono text-[10px] px-2 py-1 rounded-md border border-cyan-500/40 bg-cyan-500/10 text-cyan-300 hover:bg-cyan-500/20 transition">
+          Use GPS
+        </button>
+      </div>
+
+      <div class="grid grid-cols-2 gap-2">
+        <div>
+          <label class="block mono text-[10px] text-slate-500 uppercase mb-1">Lat</label>
+          <input id="latInput" type="number" step="0.0001" value="28.4312" class="w-full rounded-lg bg-slate-900 border border-slate-800 px-2.5 py-1.5 text-xs mono text-white outline-none focus:border-cyan-400" />
+        </div>
+        <div>
+          <label class="block mono text-[10px] text-slate-500 uppercase mb-1">Lon</label>
+          <input id="lonInput" type="number" step="0.0001" value="-81.3081" class="w-full rounded-lg bg-slate-900 border border-slate-800 px-2.5 py-1.5 text-xs mono text-white outline-none focus:border-cyan-400" />
+        </div>
+      </div>
+
+      <div class="grid grid-cols-2 gap-2">
+        <button id="streamBtn" disabled class="py-2.5 rounded-xl bg-emerald-500/20 border border-emerald-500/40 text-emerald-300 font-semibold text-xs disabled:opacity-40 transition">
+          Start Auto-Stream
+        </button>
+        <button id="sendOnceBtn" disabled class="py-2.5 rounded-xl bg-slate-800 border border-slate-700 text-slate-200 font-semibold text-xs disabled:opacity-40 transition">
+          Send Once
+        </button>
+      </div>
+    </div>
+
+    <!-- Live Log -->
+    <div class="rounded-xl bg-slate-950 border border-slate-800 p-3">
+      <div class="flex items-center justify-between mb-1.5">
+        <span class="mono text-[10px] uppercase text-slate-500">Live Traffic Sent</span>
+        <span id="statusText" class="mono text-[10px] text-cyan-400">Ready</span>
+      </div>
+      <div id="flightLog" class="mono text-[11px] text-emerald-300 space-y-1 max-h-36 overflow-y-auto">
+        <div class="text-slate-600">Waiting for BLE connection...</div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    const SERVICE_UUID = '6e400001-b5a3-f393-e0a9-e50e24dcca9e';
+    const CHAR_UUID    = '6e400002-b5a3-f393-e0a9-e50e24dcca9e';
+
+    let rxChar = null;
+    let streamTimer = null;
+    const encoder = new TextEncoder();
+
+    const connectBtn  = document.getElementById('connectBtn');
+    const streamBtn   = document.getElementById('streamBtn');
+    const sendOnceBtn = document.getElementById('sendOnceBtn');
+    const gpsBtn      = document.getElementById('gpsBtn');
+    const bleBadge    = document.getElementById('bleBadge');
+    const statusText  = document.getElementById('statusText');
+    const flightLog   = document.getElementById('flightLog');
+    const latInput    = document.getElementById('latInput');
+    const lonInput    = document.getElementById('lonInput');
+
+    function logMsg(msg, isErr = false) {
+      const div = document.createElement('div');
+      div.className = isErr ? 'text-rose-400' : 'text-emerald-300';
+      div.textContent = msg;
+      flightLog.prepend(div);
+      while (flightLog.children.length > 12) flightLog.removeChild(flightLog.lastChild);
+    }
+
+    // Distance (nm) and bearing (deg) from origin to aircraft
+    function calcDistAndBearing(lat1, lon1, lat2, lon2) {
+      const R = 3440.065; // Earth radius in nautical miles
+      const toRad = d => (d * Math.PI) / 180;
+      const toDeg = r => (r * 180) / Math.PI;
+      const dLat = toRad(lat2 - lat1);
+      const dLon = toRad(lon2 - lon1);
+      const a = Math.sin(dLat / 2) ** 2 +
+                Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.sin(dLon / 2) ** 2;
+      const distNm = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      const y = Math.sin(dLon) * Math.cos(toRad(lat2));
+      const x = Math.cos(toRad(lat1)) * Math.sin(toRad(lat2)) -
+                Math.sin(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.cos(dLon);
+      const brgDeg = (toDeg(Math.atan2(y, x)) + 360) % 360;
+      return { distNm, brgDeg };
+    }
+
+    // Connect over Web Bluetooth
+    connectBtn.addEventListener('click', async () => {
+      if (!navigator.bluetooth) {
+        logMsg('Web Bluetooth not supported. Use Bluefy on iOS or Chrome on PC.', true);
+        return;
+      }
+      try {
+        statusText.textContent = 'Scanning...';
+        const device = await navigator.bluetooth.requestDevice({
+          filters: [{ namePrefix: 'SkySync' }],
+          optionalServices: [SERVICE_UUID]
+        });
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        rxChar = await service.getCharacteristic(CHAR_UUID);
+
+        device.addEventListener('gattserverdisconnected', () => {
+          rxChar = null;
+          if (streamTimer) { clearInterval(streamTimer); streamTimer = null; }
+          bleBadge.textContent = 'BLE: OFF';
+          bleBadge.className = 'mono text-[10px] font-bold px-2.5 py-1 rounded-full border border-slate-700 bg-slate-950 text-slate-400';
+          streamBtn.disabled = true;
+          sendOnceBtn.disabled = true;
+          streamBtn.textContent = 'Start Auto-Stream';
+          logMsg('Disconnected from SkySync-Radar.', true);
+        });
+
+        bleBadge.textContent = 'BLE: LINKED';
+        bleBadge.className = 'mono text-[10px] font-bold px-2.5 py-1 rounded-full border border-cyan-500/50 bg-cyan-500/15 text-cyan-300';
+        streamBtn.disabled = false;
+        sendOnceBtn.disabled = false;
+        statusText.textContent = 'Connected';
+        flightLog.innerHTML = '';
+        logMsg('Connected to SkySync-Radar!');
+      } catch (err) {
+        statusText.textContent = 'Error';
+        logMsg('BLE error: ' + err.message, true);
+      }
+    });
+
+    // Optional iPhone GPS button
+    gpsBtn.addEventListener('click', () => {
+      if (!navigator.geolocation) { logMsg('GPS unavailable.', true); return; }
+      navigator.geolocation.getCurrentPosition(pos => {
+        latInput.value = pos.coords.latitude.toFixed(4);
+        lonInput.value = pos.coords.longitude.toFixed(4);
+        logMsg(`Origin set: ${latInput.value}, ${lonInput.value}`);
+      }, err => logMsg('GPS error: ' + err.message, true));
+    });
+
+    // Fetch real ADS-B traffic from adsb.lol and push top 4 closest to ESP32
+    async function fetchAndPush() {
+      if (!rxChar) return;
+      const lat = parseFloat(latInput.value);
+      const lon = parseFloat(lonInput.value);
+      try {
+        statusText.textContent = 'Fetching ADS-B...';
+        const res = await fetch(`https://api.adsb.lol/v2/lat/${lat}/lon/${lon}/dist/50`);
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        const ac = (data.ac || [])
+          .filter(p => p.lat && p.lon)
+          .map(p => {
+            const { distNm, brgDeg } = calcDistAndBearing(lat, lon, p.lat, p.lon);
+            return {
+              call: (p.flight || p.hex || 'N/A').trim().slice(0, 8),
+              distNm,
+              brgDeg,
+              altFt: typeof p.alt_baro === 'number' ? p.alt_baro : 0,
+              spdKt: typeof p.gs === 'number' ? Math.round(p.gs) : 0
+            };
+          })
+          .sort((a, b) => a.distNm - b.distNm)
+          .slice(0, 4);
+
+        if (ac.length === 0) {
+          logMsg('No airborne targets within 50nm.');
+          statusText.textContent = '0 targets';
+          return;
+        }
+
+        for (const p of ac) {
+          const payload = `${p.call},${p.distNm.toFixed(1)},${Math.round(p.brgDeg)},${p.altFt},${p.spdKt}`;
+          await rxChar.writeValue(encoder.encode(payload));
+          logMsg(`TX -> ${payload}`);
+          await new Promise(r => setTimeout(r, 120));
+        }
+        statusText.textContent = `Sent ${ac.length} planes`;
+      } catch (err) {
+        statusText.textContent = 'Feed error';
+        logMsg('ADS-B fetch error: ' + err.message, true);
+      }
+    }
+
+    sendOnceBtn.addEventListener('click', fetchAndPush);
+
+    streamBtn.addEventListener('click', () => {
+      if (streamTimer) {
+        clearInterval(streamTimer);
+        streamTimer = null;
+        streamBtn.textContent = 'Start Auto-Stream';
+        statusText.textContent = 'Paused';
+      } else {
+        fetchAndPush();
+        streamTimer = setInterval(fetchAndPush, 5000);
+        streamBtn.textContent = 'Stop Auto-Stream';
+      }
+    });
+  </script>
+</body>
+</html>
