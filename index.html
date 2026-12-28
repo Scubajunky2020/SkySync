@@ -105,6 +105,100 @@
     function calcDistAndBearing(lat1, lon1, lat2, lon2) {
       const R = 3440.065; // Earth radius in nautical miles
       const toRad = d => (d * Math.PI) / 180;
+      const dLat = toRad(lat2 - lat1);
+      const dLon = toRad(lon2 - lon1);
+      const a =
+        Math.sin(dLat / 2) * Math.sin(dLat / 2) +
+        Math.cos(toRad(lat1)) * Math.cos(toRad(lat2)) *
+        Math.sin(dLon / 2) * Math.sin(dLon / 2);
+      const c = 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+      const distNm = R * c;
+
+      const y = Math.sin(dLon) * Math.cos(toRad(lat2));
+      const x =
+        Math.cos(toRad(lat1)) * Math.sin(toRad(lat2)) -
+        Math.sin(toRad(lat1)) * Math.cos(toRad(lat2)) * Math.cos(dLon);
+      const brgDeg = ((Math.atan2(y, x) * 180) / Math.PI + 360) % 360;
+      return { distNm, brgDeg };
+    }
+
+    function setConnectedUi(connected) {
+      if (connected) {
+        bleBadge.textContent = 'BLE: LINKED';
+        bleBadge.className = 'mono text-[10px] font-bold px-2.5 py-1 rounded-full border border-emerald-500/50 bg-emerald-500/15 text-emerald-300';
+        connectBtn.textContent = 'Connected to SkySync-Radar';
+        streamBtn.disabled = false;
+        sendOnceBtn.disabled = false;
+        statusText.textContent = 'BLE Linked';
+      } else {
+        rxChar = null;
+        if (streamTimer) {
+          clearInterval(streamTimer);
+          streamTimer = null;
+          streamBtn.textContent = 'Start Auto-Stream';
+        }
+        bleBadge.textContent = 'BLE: OFF';
+        bleBadge.className = 'mono text-[10px] font-bold px-2.5 py-1 rounded-full border border-slate-700 bg-slate-950 text-slate-400';
+        connectBtn.textContent = 'Connect to SkySync-Radar';
+        streamBtn.disabled = true;
+        sendOnceBtn.disabled = true;
+        statusText.textContent = 'Disconnected';
+      }
+    }
+
+    connectBtn.addEventListener('click', async () => {
+      if (!navigator.bluetooth) {
+        logMsg('Web Bluetooth unavailable here. Open this page in Bluefy on iPhone.', true);
+        statusText.textContent = 'No WebBLE';
+        return;
+      }
+
+      try {
+        statusText.textContent = 'Scanning...';
+        const device = await navigator.bluetooth.requestDevice({
+          filters: [{ name: 'SkySync-Radar' }],
+          optionalServices: [SERVICE_UUID]
+        });
+
+        device.addEventListener('gattserverdisconnected', () => {
+          setConnectedUi(false);
+          logMsg('BLE disconnected.', true);
+        });
+
+        statusText.textContent = 'Connecting...';
+        const server = await device.gatt.connect();
+        const service = await server.getPrimaryService(SERVICE_UUID);
+        rxChar = await service.getCharacteristic(CHAR_UUID);
+
+        setConnectedUi(true);
+        logMsg('Connected to SkySync-Radar!');
+      } catch (err) {
+        setConnectedUi(false);
+        logMsg('BLE connect error: ' + (err?.message || 'cancelled'), true);
+      }
+    });
+
+    gpsBtn.addEventListener('click', () => {
+      if (!navigator.geolocation) {
+        logMsg('GPS unavailable in this browser.', true);
+        return;
+      }
+      statusText.textContent = 'Locating...';
+      navigator.geolocation.getCurrentPosition(
+        (pos) => {
+          latInput.value = pos.coords.latitude.toFixed(4);
+          lonInput.value = pos.coords.longitude.toFixed(4);
+          statusText.textContent = 'GPS updated';
+          logMsg(`Origin set to ${latInput.value}, ${lonInput.value}`);
+        },
+        (err) => {
+          statusText.textContent = 'GPS error';
+          logMsg('GPS error: ' + err.message, true);
+        },
+        { enableHighAccuracy: true, timeout: 10000 }
+      );
+    });
+
     // Fetch real ADS-B traffic from adsb.lol (with CORS proxies + fallbacks) and push top 4 closest to ESP32
     async function fetchJsonWithTimeout(url, timeoutMs = 8000) {
       const controller = new AbortController();
